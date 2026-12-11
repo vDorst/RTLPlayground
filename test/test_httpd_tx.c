@@ -518,7 +518,7 @@ static void scenario_growing_window(void)
 static void scenario_rexmit_after_shrink(void)
 {
 	uint8_t original[MSS_FULL + 64];
-	int original_len, same = 1;
+	int original_len, early, same = 1;
 
 	session_start(MSS_FULL);
 	request_file(MSS_FULL);
@@ -538,7 +538,9 @@ static void scenario_rexmit_after_shrink(void)
 	memset(&uip_buf[UIP_LLH_LEN + 40], 0xaa, MSS_FULL);
 
 	last_tx_len = 0;
-	run_periodic(UIP_RTO + 2);
+	run_periodic(UIP_RTO * UIP_RTO_PERIODS);
+	early = last_tx_len;
+	run_periodic(2 * UIP_RTO_PERIODS);
 
 	if (last_tx_len != original_len || memcmp(last_tx, original, original_len))
 		same = 0;
@@ -548,6 +550,7 @@ static void scenario_rexmit_after_shrink(void)
 		       original_len, last_tx_len);
 
 	CHECK(original_len > 0, "retransmission: the first segment went out");
+	CHECK(!early, "retransmission: none while UIP_RTO periods have not passed");
 	CHECK(same, "retransmission: the repeat carries the same bytes");
 }
 
@@ -941,6 +944,37 @@ static void scenario_fragmented_post_header(void)
 	      "fragmented header: login body is parsed after reassembly");
 }
 
+static void login_with(const char *body)
+{
+	static char req[256];
+
+	snprintf(req, sizeof(req),
+		 "POST /login HTTP/1.1\r\n"
+		 "Content-Length: %d\r\n"
+		 "Content-Type: application/x-www-form-urlencoded\r\n"
+		 "\r\n%s", (int)strlen(body), body);
+	login_session_start();
+	strcpy(passwd, "x[^\xc3\xa9");	/* "x[^é" in UTF-8 */
+	client_send(TCP_ACK | TCP_PSH, req, (int)strlen(req));
+}
+
+static void scenario_login_percent_case(void)
+{
+	/* RFC 3986 allows either case in a percent escape. A lowercase digit
+	 * decoded as uppercase is off by 0x20, which only shows where the
+	 * escaped byte lacks that bit: '[' (5b), '^' (5e), and any byte whose
+	 * high digit is a letter, like the a9 of 'é'. */
+	login_with("pwd=x%5B%5E%C3%A9");
+	CHECK(stream_contains("Location: index.html\r\n"),
+	      "login: uppercase percent escapes decode");
+	login_with("pwd=x%5b%5e%c3%a9");
+	CHECK(stream_contains("Location: index.html\r\n"),
+	      "login: lowercase percent escapes decode");
+	login_with("pwd=x%5b%5e%c3%aa");
+	CHECK(stream_contains("Location: login.html\r\n"),
+	      "login: a wrong password is still refused");
+}
+
 static void scenario_split_content_type(void)
 {
 	static const char first[] =
@@ -1245,6 +1279,65 @@ static void scenario_login_without_cookie_replaces_least_recently_used(void)
 	CHECK(others_kept(0, 2, 3),
 	      "login without a cookie: the other three stay");
 	fake_now = 0;
+}
+
+static int cookie_opens(const char *cookie, const char *stored)
+{
+	char get[256];
+
+	snprintf(get, sizeof(get), "GET " PROTECTED_FILE_NAME " HTTP/1.1\r\nHost: sw\r\n%s\r\n", cookie);
+	session_start(MSS_FULL);
+	strcpy(session_id, stored);
+	last_session_use[0] = fake_now;
+	client_send(TCP_ACK | TCP_PSH, get, (int)strlen(get));
+	return stream_contains("HTTP/1.1 200 OK\r\n") && !stream_contains("Location: login.html\r\n");
+}
+
+/* Only the stored session id opens a protected page, and only while it is
+ * fresh. An empty slot must not match an empty cookie value. */
+static void scenario_session_cookie_must_match(void)
+{
+	static const char post[] =
+		"POST /login HTTP/1.1\r\n"
+		"Content-Length: 8\r\n"
+		"Content-Type: application/x-www-form-urlencoded\r\n"
+		"\r\n"
+		"pwd=4321";
+	static const char get[] =
+		"GET " PROTECTED_FILE_NAME " HTTP/1.1\r\n"
+		"Host: sw\r\n"
+		"Cookie: session=0123456789ab\r\n"
+		"\r\n";
+
+	CHECK(cookie_opens("Cookie: session=0123456789ab\r\n", "0123456789ab"),
+	      "session control: the stored id opens the protected page");
+	CHECK(!cookie_opens("Cookie: session=0123456789ac\r\n", "0123456789ab"),
+	      "session: an id that differs in its last character is refused");
+	CHECK(!cookie_opens("Cookie: session=0123456789a\r\n", "0123456789ab"),
+	      "session: a prefix of the id is refused");
+	CHECK(!cookie_opens("Cookie: session=0123456789abc\r\n", "0123456789ab"),
+	      "session: the id with a character added is refused");
+	CHECK(!cookie_opens("Cookie: session=\r\n", "0123456789ab"),
+	      "session: an empty value is refused");
+	CHECK(!cookie_opens("Cookie: session=\r\n", ""),
+	      "session: an empty value does not match an empty slot");
+	CHECK(!cookie_opens("", "0123456789ab"),
+	      "session: no cookie at all is refused");
+
+	session_timeout = 200;
+	fake_now = 1000;
+	session_start(MSS_FULL);
+	strcpy(session_id, "0123456789ab");
+	last_session_use[0] = 0;
+	client_send(TCP_ACK | TCP_PSH, get, (int)strlen(get));
+	CHECK(stream_contains("Location: login.html\r\n"),
+	      "session: an id that has not been used for longer than the timeout is refused");
+	fake_now = 0;
+
+	login_session_start();
+	client_send(TCP_ACK | TCP_PSH, post, (int)strlen(post));
+	CHECK(!stream_contains("Location: index.html\r\n") && !stream_contains("Set-Cookie"),
+	      "login: a wrong password gets no session");
 }
 
 static void scenario_fragmented_get_without_cookie(void)
@@ -1654,6 +1747,7 @@ int main(int argc, char **argv)
 	scenario_ip_length_beyond_frame();
 	scenario_upload_reset_owner();
 	scenario_fragmented_post_header();
+	scenario_login_percent_case();
 	scenario_split_content_type();
 	scenario_udp_shorter_than_its_header();
 	scenario_split_header_terminator();
@@ -1683,6 +1777,7 @@ int main(int argc, char **argv)
 
 	scenario_login_with_valid_cookie_reuses_its_slot();
 	scenario_login_without_cookie_replaces_least_recently_used();
+	scenario_session_cookie_must_match();
 
 	printf("\n%s (%d failure%s)\n",
 	       failures ? "BENCH: FAILURES" : "BENCH: ALL PASS",
